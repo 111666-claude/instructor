@@ -9,6 +9,9 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+- **Tool-call runtime**: Add `instructor.v2.tool_runtime`, a resilient per-call execution engine for batches of tool calls. Each call owns an independent state machine (`pending`/`running`/`succeeded`/`failed`/`cancelled`/`duplicate`), so one branch failing or being cancelled cannot discard or terminate the others; failures and successes are backfilled in original submission order. Hooks observe per-call lifecycle events and may only append role-validated, controlled messages through an append-only log (hook failures are isolated). Aggregation rejects duplicate call ids and invalid role/`tool_call_id` sequences and only includes terminal records, so unfinished work never pollutes confirmed state. Sync (`ToolCallEngine`, including a thread pool) and async (`AsyncToolCallEngine`, independent tasks) variants are included; success, cancellation and duplicate submissions produce distinguishable, recoverable results, and serialized records remain loadable without the newer fields for upgrade-window compatibility.
+
 ### Fixed
 - **CLI**: `instructor files download` uses `files.content` and writes raw bytes; `files list` reads every page; `files delete` and `jobs cancel` exit nonzero on failure. ([#2979](https://github.com/567-labs/instructor/issues/2979), [#2984](https://github.com/567-labs/instructor/issues/2984))
 - **CLI (Anthropic batch)**: `batch download-file` and `batch results` keep the existing file when the result stream fails.
