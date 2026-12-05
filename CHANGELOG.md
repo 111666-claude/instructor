@@ -9,6 +9,9 @@ Versioning: [Semantic Versioning](https://semver.org/spec/v2.0.0.html)
 
 ## [Unreleased]
 
+### Added
+- **Provider capabilities and schema downgrade**: New `instructor.capabilities` module (also available as `instructor.compat` and via top-level `instructor` exports) defines probeable per-provider schema capabilities (`SchemaFeature`/`CapabilityProfile`/`CapabilityProbe`) and builds minimal dialect-compatible requests (`build_compatible_request`, `build_compat_plan`) for strict JSON Schema, tool calling and plain JSON-prompt tiers across OpenAI, Anthropic, Gemini and GenAI. Adaptation preserves nullable encodings, `additionalProperties` policies and field-alias wire keys, and reports nested-list/field paths. `CapabilityRunner`/`AsyncCapabilityRunner` send the planned primary request and, only after an explicit classified schema-incompatibility rejection, perform exactly one safe degraded retry; authentication and rate-limit errors are never treated as schema incompatibilities. Every run yields an observable `CompatOutcome` (success/failed/cancelled) and streamed `CompatEvent`s; runners own per-instance listener buses, create no threads/tasks/global caches, and `close()`/`aclose()` return a caller-confirmable `ReleaseResult`. Existing `response_model`, mode and provider behavior is unchanged.
+
 ### Fixed
 - **CLI**: `instructor files download` uses `files.content` and writes raw bytes; `files list` reads every page; `files delete` and `jobs cancel` exit nonzero on failure. ([#2979](https://github.com/567-labs/instructor/issues/2979), [#2984](https://github.com/567-labs/instructor/issues/2984))
 - **CLI (Anthropic batch)**: `batch download-file` and `batch results` keep the existing file when the result stream fails.

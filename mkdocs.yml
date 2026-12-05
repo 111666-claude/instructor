@@ -273,6 +273,7 @@ nav:
     - Migration Guide: 'concepts/migration.md'
     - Mode Migration: 'concepts/mode-migration.md'
     - Hooks: 'concepts/hooks.md'
+    - Provider Capabilities and Downgrade: 'concepts/provider-capabilities.md'
     - Types: 'concepts/types.md'
     - TypedDicts: 'concepts/typeddicts.md'
     - Validators: "concepts/reask_validation.md"
