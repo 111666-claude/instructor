@@ -6,6 +6,7 @@ instead of v1's process_response.
 
 from __future__ import annotations
 
+import inspect
 import json
 import logging
 from collections.abc import Generator
@@ -47,6 +48,17 @@ from instructor.v2.core.usage import (
 )
 from instructor.v2.core.exceptions import RegistryValidationMixin
 from instructor.v2.core.registry import mode_registry
+from instructor.v2.core.stream_guard import (
+    TERMINAL_BUDGET,
+    TERMINAL_FAILED,
+    TERMINAL_INCOMPLETE,
+    AttemptGate,
+    close_stream_async,
+    close_stream_sync,
+    guarded_async_stream,
+    guarded_replay_first,
+    guarded_sync_stream,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Awaitable, Callable
@@ -108,15 +120,18 @@ def _finalize_parsed_response(
     return parsed
 
 
-def _replay_first_partial(
-    first: Any, stream: Generator[Any, None, None]
-) -> Generator[Any, None, None]:
-    try:
-        yield None  # The retry loop primes cleanup before returning the stream.
-        yield first
-        yield from stream
-    finally:
-        stream.close()
+def _close_attempt_stream(stream: Any) -> None:
+    """Best-effort deterministic release of a failed sync attempt's pipeline.
+
+    Generator/stream ``close`` is idempotent; a generator that already unwound
+    with an exception is a no-op. Closing the parser chain also closes the
+    provider stream owned by the DSL ``finally`` blocks.
+    """
+    close_stream_sync(stream)
+
+
+async def _close_attempt_stream_async(stream: Any) -> None:
+    await close_stream_async(stream)
 
 
 def _initialize_usage(provider: Provider | Mode) -> Any:
@@ -222,12 +237,18 @@ def retry_sync_v2(
     last_attempt_number = 0
     total_usage = _initialize_usage(provider)
     usage_complete = True
+    # One generation/terminal coordinator per logical call. Attempts advance
+    # the generation; the stream returned to the caller is bound to the
+    # winning attempt's generation and rejects stale late chunks.
+    call_gate = AttemptGate()
 
     try:
         for attempt in max_retries_instance:
             with attempt:
                 attempt_number = attempt.retry_state.attempt_number
                 last_attempt_number = attempt_number
+                generation = call_gate.next_generation()
+                active_stream: Any = None
                 # Call API
                 if hooks:
                     hooks.emit_completion_arguments(**kwargs)
@@ -282,6 +303,7 @@ def retry_sync_v2(
                         stream=stream,
                         is_async=False,
                     )
+                    active_stream = parsed
                     if (
                         stream
                         and isinstance(parsed, Generator)
@@ -290,15 +312,36 @@ def retry_sync_v2(
                     ):
                         # Retry before exposing a snapshot. Replaying a stream
                         # after delivery would duplicate the caller's output.
+                        # The gate binds the replay to this attempt generation
+                        # and makes close/cancellation terminal exactly once.
                         try:
                             first = next(parsed)
                         except StopIteration:
+                            # Empty stream: the parser generator already ran to
+                            # completion and released its provider stream.
                             pass
                         else:
-                            replay = _replay_first_partial(first, parsed)
+                            replay = guarded_replay_first(
+                                call_gate,
+                                generation,
+                                first,
+                                parsed,
+                            )
                             # Enter cleanup even if closed before iteration.
                             next(replay)
                             parsed = replay
+                            active_stream = replay
+                    elif stream and isinstance(parsed, Generator):
+                        # Iterable and other generator streams get the same
+                        # generation/terminal protection without priming a
+                        # fragment (their item boundaries are owned by the
+                        # DSL parser).
+                        parsed = guarded_sync_stream(
+                            call_gate,
+                            generation,
+                            parsed,
+                        )
+                        active_stream = parsed
                     logger.debug(
                         f"Successfully parsed response on attempt "
                         f"{attempt.retry_state.attempt_number}"
@@ -310,6 +353,8 @@ def retry_sync_v2(
                     )
 
                 except IncompleteOutputException:
+                    _close_attempt_stream(active_stream)
+                    call_gate.terminate(TERMINAL_INCOMPLETE)
                     raise
                 except _RETRYABLE_PARSE_ERRORS as e:
                     logger.debug(
@@ -317,6 +362,10 @@ def retry_sync_v2(
                         attempt_number,
                         type(e).__name__,
                     )
+                    # Release this attempt's pipeline before reasking so a
+                    # late chunk from the dead generation cannot reach the
+                    # next attempt's accounting or output.
+                    _close_attempt_stream(active_stream)
                     failed_attempts.append(
                         FailedAttempt(
                             attempt_number=attempt_number,
@@ -347,6 +396,7 @@ def retry_sync_v2(
                             ),
                         )
                     if budget_error is not None:
+                        call_gate.terminate(TERMINAL_BUDGET, error=budget_error)
                         if hooks:
                             hooks.emit_completion_last_attempt(
                                 budget_error,
@@ -364,13 +414,16 @@ def retry_sync_v2(
                         exception=e,
                     )
 
-                    # Will retry with modified kwargs
+                    # Will retry with modified kwargs; the next attempt gets a
+                    # fresh generation and the old one is now superseded.
                     raise
 
     except (IncompleteOutputException, TokenBudgetError):
+        call_gate.terminate(TERMINAL_INCOMPLETE)
         raise
     except Exception as e:
         # Max retries exceeded or non-validation error occurred
+        call_gate.terminate(TERMINAL_FAILED, error=e)
         logger.error(
             "Max retries exceeded. Total attempts: %d (%s)",
             last_attempt_number,
@@ -397,6 +450,7 @@ def retry_sync_v2(
         ) from e
 
     # A custom retry policy can finish without re-raising its last error.
+    call_gate.terminate(TERMINAL_FAILED)
     logger.error("Unexpected code path in retry_sync_v2")
     raise InstructorRetryException(
         str(failed_attempts[-1].exception) if failed_attempts else "Unknown error",
@@ -543,12 +597,16 @@ async def retry_async_v2(
     last_attempt_number = 0
     total_usage = _initialize_usage(provider)
     usage_complete = True
+    # Request-local generation/terminal coordinator; see retry_sync_v2.
+    call_gate = AttemptGate()
 
     try:
         async for attempt in max_retries_instance:
             with attempt:
                 attempt_number = attempt.retry_state.attempt_number
                 last_attempt_number = attempt_number
+                generation = call_gate.next_generation()
+                active_stream: Any = None
                 # Call API
                 if hooks:
                     hooks.emit_completion_arguments(**kwargs)
@@ -603,6 +661,17 @@ async def retry_async_v2(
                         stream=stream,
                         is_async=True,
                     )
+                    active_stream = parsed
+                    if stream and inspect.isasyncgen(parsed):
+                        # Bind the async stream to this attempt generation so
+                        # cancellation/aclose and supersession reject late
+                        # chunks and settle cleanup exactly once.
+                        parsed = guarded_async_stream(
+                            call_gate,
+                            generation,
+                            parsed,
+                        )
+                        active_stream = parsed
                     logger.debug(
                         f"Successfully parsed response on attempt "
                         f"{attempt.retry_state.attempt_number}"
@@ -614,6 +683,8 @@ async def retry_async_v2(
                     )
 
                 except IncompleteOutputException:
+                    await _close_attempt_stream_async(active_stream)
+                    call_gate.terminate(TERMINAL_INCOMPLETE)
                     raise
                 except _RETRYABLE_PARSE_ERRORS as e:
                     logger.debug(
@@ -621,6 +692,8 @@ async def retry_async_v2(
                         attempt_number,
                         type(e).__name__,
                     )
+                    # Release the failed attempt pipeline before reasking.
+                    await _close_attempt_stream_async(active_stream)
                     failed_attempts.append(
                         FailedAttempt(
                             attempt_number=attempt_number,
@@ -651,6 +724,7 @@ async def retry_async_v2(
                             ),
                         )
                     if budget_error is not None:
+                        call_gate.terminate(TERMINAL_BUDGET, error=budget_error)
                         if hooks:
                             hooks.emit_completion_last_attempt(
                                 budget_error,
@@ -668,13 +742,16 @@ async def retry_async_v2(
                         exception=e,
                     )
 
-                    # Will retry with modified kwargs
+                    # Will retry with modified kwargs; the next attempt gets
+                    # a fresh generation and the old one is superseded.
                     raise
 
     except (IncompleteOutputException, TokenBudgetError):
+        call_gate.terminate(TERMINAL_INCOMPLETE)
         raise
     except Exception as e:
         # Max retries exceeded or non-validation error occurred
+        call_gate.terminate(TERMINAL_FAILED, error=e)
         logger.error(
             "Max retries exceeded. Total attempts: %d (%s)",
             last_attempt_number,
@@ -701,6 +778,7 @@ async def retry_async_v2(
         ) from e
 
     # A custom retry policy can finish without re-raising its last error.
+    call_gate.terminate(TERMINAL_FAILED)
     logger.error("Unexpected code path in retry_async_v2")
     raise InstructorRetryException(
         str(failed_attempts[-1].exception) if failed_attempts else "Unknown error",
