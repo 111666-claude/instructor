@@ -160,6 +160,7 @@ def retry_sync_v2(
     strict: bool,
     hooks: Hooks | None = None,
     token_budget: int | None = None,
+    usage_collector: Any | None = None,
 ) -> T_Model:
     """Sync retry logic using v2 registry handlers.
 
@@ -258,6 +259,11 @@ def retry_sync_v2(
                             ),
                         )
                     raise
+
+                if usage_collector is not None and kwargs.get("stream", False):
+                    from instructor.cache.streaming import UsageTeeSync
+
+                    response = UsageTeeSync(response, usage_collector)
 
                 if hooks:
                     hooks.emit_completion_response(response)
@@ -481,6 +487,7 @@ async def retry_async_v2(
     strict: bool,
     hooks: Hooks | None = None,
     token_budget: int | None = None,
+    usage_collector: Any | None = None,
 ) -> T_Model:
     """Async retry logic using v2 registry handlers.
 
@@ -579,6 +586,11 @@ async def retry_async_v2(
                             ),
                         )
                     raise
+
+                if usage_collector is not None and kwargs.get("stream", False):
+                    from instructor.cache.streaming import UsageTeeAsync
+
+                    response = UsageTeeAsync(response, usage_collector)
 
                 if hooks:
                     hooks.emit_completion_response(response)

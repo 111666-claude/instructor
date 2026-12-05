@@ -136,6 +136,106 @@ print(key)  # → 9b8f5e2c8c9e…
 If you need custom behaviour (e.g. ignoring certain prompt fields) you can
 write your own helper and pass a derived key into a bespoke cache adapter.
 
+### Streaming responses are cached only when complete
+
+`create_partial` and `create_iterable` streams are not written to the cache
+while chunks are still arriving. Instructor forwards every snapshot to the
+caller, and only after the stream finishes does it:
+
+1. aggregate the terminal result (the final `Partial` snapshot or every
+   `Iterable` item);
+2. re-run complete validation against the response model, including the
+   structural JSON-completeness check;
+3. store the validated result together with a completion-shaped raw envelope
+   that preserves the provider usage.
+
+If the stream is truncated by the token limit, ends with unfinished JSON, or
+is closed/cancelled early, nothing is cached and the settlement is marked
+incomplete or cancelled. A later identical streaming call replays the stored
+complete result as the same kind of stream (one final Partial snapshot or one
+item per Iterable task) without calling the provider.
+
+The cache key for a streaming call includes `stream: true` and the DSL response
+model schema, so streaming and non-streaming entries never mix.
+
+### Observing hits, replays and usage settlements
+
+Pass a `CacheObserver` (also exported as `UsageLedger`) with `usage_ledger=`
+to collect verifiable usage and outcomes for every call. The observer is
+caller-owned, thread-safe, and keeps no background tasks or global registries:
+
+```python
+from instructor import from_provider
+from instructor.cache import AutoCache, CacheObserver
+from pydantic import BaseModel
+
+
+class Answer(BaseModel):
+    value: int
+
+
+cache = AutoCache(maxsize=1000)
+observer = CacheObserver(name="extraction")
+client = from_provider("openai/gpt-6-luna", cache=cache)
+
+answer = client.create(
+    messages=[{"role": "user", "content": "Return 42"}],
+    response_model=Answer,
+    usage_ledger=observer,
+)
+
+snapshot = observer.snapshot()
+print(snapshot.hits, snapshot.misses, snapshot.stores)
+#> 0 1 1
+for record in snapshot.records:
+    print(record.kind, record.outcome, record.total_tokens, record.complete)
+#> miss success 15 True
+
+# The same call again is a cache hit; its stored usage is replayed.
+client.create(
+    messages=[{"role": "user", "content": "Return 42"}],
+    response_model=Answer,
+    usage_ledger=observer,
+)
+print([(r.kind, r.total_tokens) for r in observer.records])
+#> [('miss', 15), ('hit', 15)]
+
+release = observer.close()
+print(release.released, release.listeners_removed)
+#> True 0
+```
+
+Each logical call settles at most one `UsageRecord` under its per-call id:
+
+- `miss` -- a live provider call whose result passed validation;
+- `hit` -- a non-streaming response served from the cache, replaying the
+  usage stored in its raw envelope;
+- `replay` -- a cached streaming/iterable result replayed as a stream;
+- `cancel` -- a stream stopped by the caller or by task cancellation before
+  completion, recording only usage the provider actually reported.
+
+A late or duplicate settlement (a trailing usage chunk, double finalization or
+a repeated `close()`) returns the original record and increments
+`duplicates`; token totals are never added twice. `CallOutcome` records carry
+`success`, `failure` or `cancelled` status with the key fingerprint (a 12-char
+prefix of the SHA-256 key) and error type. The same events are available through
+Instructor hooks (`cache:hit`, `cache:miss`, `cache:store`,
+`cache:store-error`, `usage:settled`, `call:outcome`):
+
+```python
+def on_outcome(outcome):
+    print(outcome.status, outcome.cache_status)
+
+
+client.on("call:outcome", on_outcome)
+```
+
+Observer and hook payloads contain key fingerprints, counters and token counts
+only -- never message text or prompts. Call `observer.close()` (or use it as a
+context manager) to detach every subscriber; the returned `ReleaseResult`
+confirms how many listeners were removed and how many records were settled, and
+calling `close()` again is safe.
+
 ### Raw Response Reconstruction
 
 For raw completion objects (used with `create_with_completion`), we use a `SimpleNamespace` trick to reconstruct the original object structure:

@@ -37,6 +37,31 @@ __all__ = [
     "AutoCache",
     "DiskCache",
     "make_cache_key",
+    "make_request_cache_key",
+    "client_cache_identity",
+    "load_cached_response",
+    "store_cached_response",
+    # Observable accounting and streaming settlement
+    "CacheObserver",
+    "UsageLedger",
+    "UsageRecord",
+    "CallOutcome",
+    "CallOutcomeStatus",
+    "SettlementKind",
+    "ObservabilityEvent",
+    "ObserverSnapshot",
+    "ReleaseResult",
+    "CallSettlement",
+    "key_fingerprint",
+    "normalize_usage",
+    "StreamUsageCollector",
+    "UsageTeeSync",
+    "UsageTeeAsync",
+    "cached_raw_usage",
+    "observe_cached_sync_stream",
+    "observe_cached_async_stream",
+    "replay_cached_sync_stream",
+    "replay_cached_async_stream",
 ]
 
 
@@ -215,18 +240,31 @@ def make_cache_key(
     fixed regardless of input size.
 
     Components that influence the key:
-        • provider/model name
+        • provider/model name (the *requested* model identity; the model
+          actually served is recorded on the settled usage/outcome)
         • serialized *messages* (user + system prompt, etc.)
         • *system* – providers such as Anthropic and Bedrock hoist system
           messages out of ``messages`` into a separate top-level parameter,
           so it has to be hashed separately or two calls that only differ in
           their system prompt would collide.
         • *mode* (Tools, JSON, …) – helps when users change Instructor mode
-        • *response_model* schema – so edits to field definitions or
-          descriptions invalidate prior cache entries (critical!).
+        • *response_model* identity and JSON schema – the class identity
+          (module + qualname) plus the entire schema, so edits to field
+          definitions or descriptions invalidate prior cache entries and two
+          distinct response models with structurally identical schemas do not
+          share an entry.
+        • every semantic request field – sampling (temperature, top_p, seed,
+          penalties, stop, reasoning controls, …), tool/function definitions
+          and choice, output formatting (``response_format``), streaming flags
+          and provider-specific generation configs.  Transport/auth settings
+          are excluded here and covered by :func:`client_cache_identity`.
+
+    The returned value is always a SHA-256 hex digest; prompt text only ever
+    enters the hash input and never appears in a readable key component.
     """
 
     payload: dict[str, Any] = {
+        "version": 1,
         "model": model,
         "messages": messages,
         "mode": mode,
@@ -236,7 +274,12 @@ def make_cache_key(
     if namespace is not None:
         payload["namespace"] = namespace
     if request_kwargs is not None:
-        generation_fields = (
+        # Fields that change the model's semantic output.  Tool definitions
+        # and output format were previously absent from this whitelist, so two
+        # calls with the same prompt/model/temperature but different tools or
+        # response formats could share a key.
+        semantic_fields = (
+            # Sampling / decoding
             "temperature",
             "top_p",
             "top_k",
@@ -258,9 +301,23 @@ def make_cache_key(
             "inferenceConfig",
             "additionalModelRequestFields",
             "extra_body",
+            # Tools / function calling
+            "tools",
+            "tool_choice",
+            "functions",
+            "function_call",
+            "parallel_tool_calls",
+            # Output shape / transport semantics
+            "response_format",
+            "stream",
+            "stream_options",
+            "modalities",
+            "audio",
+            "prediction",
+            "user",
         )
         generation = {}
-        for field in generation_fields:
+        for field in semantic_fields:
             value = request_kwargs.get(field)
             if value is not None:
                 if isinstance(value, BaseModel):
@@ -282,8 +339,16 @@ def make_cache_key(
         payload["system"] = system
 
     if response_model is not None:
-        # Include the entire JSON schema – guarantees busting when either
-        # a field or its meta (title, description, constraints) changes.
+        # Include the class identity in addition to the whole JSON schema:
+        # identical schemas on two distinct response models must not collide,
+        # and schema changes bust the key as before.
+        payload["response_model_identity"] = {
+            "module": getattr(response_model, "__module__", None),
+            "qualname": getattr(
+                response_model, "__qualname__", response_model.__name__
+            ),
+            "name": response_model.__name__,
+        }
         payload["schema"] = response_model.model_json_schema()
 
     data = json.dumps(_canonical_cache_value(payload), allow_nan=False)
@@ -399,6 +464,11 @@ def make_request_cache_key(
             "request": request,
             "args": args,
             "schema": response_model.model_json_schema(),
+            # Class identity complements the schema: two distinct response
+            # models that happen to share a JSON schema must not collide.
+            "response_model_identity": (
+                f"{response_model.__module__}.{response_model.__qualname__}"
+            ),
             "provider": provider,
             "mode": mode,
             "namespace": namespace,
@@ -432,3 +502,33 @@ def store_cached_response(
     from instructor.v2.core.cache_response import store_cached_response as store
 
     store(cache, key, model, ttl=ttl)
+
+
+# -------------------------------------------------------------------------
+# Observable accounting and cache-aware streaming
+# -------------------------------------------------------------------------
+
+from instructor.cache.observability import (  # noqa: E402
+    CallOutcome,
+    CallOutcomeStatus,
+    CallSettlement,
+    CacheObserver,
+    ObservabilityEvent,
+    ObserverSnapshot,
+    ReleaseResult,
+    SettlementKind,
+    UsageLedger,
+    UsageRecord,
+    key_fingerprint,
+    normalize_usage,
+)
+from instructor.cache.streaming import (  # noqa: E402
+    StreamUsageCollector,
+    UsageTeeAsync,
+    UsageTeeSync,
+    cached_raw_usage,
+    observe_cached_async_stream,
+    observe_cached_sync_stream,
+    replay_cached_async_stream,
+    replay_cached_sync_stream,
+)

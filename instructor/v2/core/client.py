@@ -451,6 +451,12 @@ class Instructor(Generic[_ResponseT]):
                 "completion:last_attempt",
                 "completion:usage",
                 "parse:error",
+                "cache:hit",
+                "cache:miss",
+                "cache:store",
+                "cache:store-error",
+                "usage:settled",
+                "call:outcome",
             ]
         ),
         handler: Callable[[Any], None],
@@ -468,6 +474,12 @@ class Instructor(Generic[_ResponseT]):
                 "completion:last_attempt",
                 "completion:usage",
                 "parse:error",
+                "cache:hit",
+                "cache:miss",
+                "cache:store",
+                "cache:store-error",
+                "usage:settled",
+                "call:outcome",
             ]
         ),
         handler: Callable[[Any], None],
@@ -485,6 +497,12 @@ class Instructor(Generic[_ResponseT]):
                 "completion:last_attempt",
                 "completion:usage",
                 "parse:error",
+                "cache:hit",
+                "cache:miss",
+                "cache:store",
+                "cache:store-error",
+                "usage:settled",
+                "call:outcome",
             ]
         )
         | None = None,

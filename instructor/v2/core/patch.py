@@ -5,12 +5,13 @@ Simplified patching logic that uses the v2 mode registry for handler dispatch.
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import warnings
 from uuid import uuid4
 
 from instructor.v2.validation.async_validators import reject_async_validators
-from collections.abc import Awaitable
+from collections.abc import Awaitable, Generator
 from functools import wraps
 from typing import TYPE_CHECKING, Any, Protocol, TypeVar, cast, get_args, overload
 
@@ -54,15 +55,16 @@ def _apply_openai_model_defaults(
 
 def _store_cached_result(
     cache: Any, key: str, result: Any, requested_model: Any, ttl: int | None
-) -> None:
+) -> bool:
+    """Store a non-streaming result. Return True when a cache entry was written."""
     if isinstance(result, BaseModel):
         from instructor.v2.core.cache_response import store_cached_response
 
         try:
             store_cached_response(cache, key, result, ttl=ttl)
         except ModuleNotFoundError:
-            pass
-        return
+            return False
+        return True
 
     name = getattr(requested_model, "__name__", type(requested_model).__name__)
     args = get_args(requested_model)
@@ -74,6 +76,135 @@ def _store_cached_result(
         name,
         type(result).__name__,
     )
+    return False
+
+
+def _pop_observability(kwargs: dict[str, Any]) -> Any:
+    """Pop the optional caller-owned accounting sink (never sent to the SDK)."""
+    observer = kwargs.pop("usage_ledger", None)
+    alias = kwargs.pop("cache_observer", None)
+    if observer is None:
+        observer = alias
+    elif alias is not None and alias is not observer:
+        raise ValueError(
+            "usage_ledger and cache_observer are aliases; pass at most one"
+        )
+    if observer is not None and not hasattr(observer, "settle_usage"):
+        raise TypeError(
+            "usage_ledger/cache_observer must be a CacheObserver (UsageLedger) instance"
+        )
+    return observer
+
+
+def _emit_observability(hooks: Hooks | None, event_type: str, payload: Any) -> None:
+    """Forward an observability event to the per-call/combined hook bus."""
+    if hooks is None:
+        return
+    try:
+        hooks.emit_observability(event_type, payload)
+    except Exception:  # noqa: BLE001 - observability must never change call semantics
+        logger.debug("Failed to emit observability hook %s", event_type, exc_info=True)
+
+
+def _emit_cache_hit_events(
+    hooks: Hooks | None, settlement: Any, record: Any, *, is_stream: bool
+) -> None:
+    """Emit cache:hit plus the terminal call:outcome for a served cache entry."""
+    _emit_observability(
+        hooks,
+        "cache:hit",
+        {
+            "key_fingerprint": settlement.fingerprint,
+            "stream": is_stream,
+            "usage": record.to_dict(),
+        },
+    )
+    outcome = settlement.outcome
+    _emit_observability(
+        hooks,
+        "call:outcome",
+        outcome.to_dict()
+        if outcome is not None
+        else {"status": "success", "cache_status": "hit"},
+    )
+
+
+def _observability_sink(hooks: Hooks | None) -> Any:
+    if hooks is None:
+        return None
+
+    def sink(event_type: str, payload: dict[str, Any]) -> None:
+        _emit_observability(hooks, event_type, payload)
+
+    return sink
+
+
+def _stream_usage_emitter(hooks: Hooks | None) -> Any:
+    """Re-emit captured streaming usage through the legacy usage callback."""
+    if hooks is None:
+        return None
+
+    def emit(usage: Any) -> None:
+        from instructor.v2.core.usage import _usage_snapshot
+
+        hooks.emit_completion_usage(_usage_snapshot(usage))
+
+    return emit
+
+
+def _settle_completed_model(
+    settlement: Any, response: Any, *, cache_status: str
+) -> Any:
+    """Settle one successful non-streaming call from its accumulated usage."""
+    total_usage = getattr(response, "_total_usage", None)
+    if total_usage is None:
+        raw_response = getattr(response, "_raw_response", None)
+        total_usage = getattr(raw_response, "usage", None)
+    record = settlement.settle(
+        kind="miss",
+        outcome="success",
+        usage=total_usage,
+        complete=total_usage is not None,
+    )
+    settlement.record_outcome("success", cache_status=cache_status, usage=record)
+    return record
+
+
+def _settle_failed_call(
+    settlement: Any, error: BaseException, *, cache_status: str
+) -> None:
+    """Settle a call that raised out of the retry loop exactly once."""
+    usage = getattr(error, "total_usage", None)
+    if usage is None:
+        last_completion = getattr(error, "last_completion", None)
+        usage = getattr(last_completion, "usage", None)
+    # The retry layer wraps provider/parse failures in InstructorRetryException;
+    # report the root cause type/message in the observable outcome while the
+    # original wrapper keeps propagating unchanged.
+    outcome_error: BaseException = error
+    if type(error).__name__ == "InstructorRetryException":
+        root_cause = getattr(error, "__cause__", None) or getattr(
+            error, "__context__", None
+        )
+        if isinstance(root_cause, BaseException):
+            outcome_error = root_cause
+    record = settlement.settle(
+        kind="miss",
+        outcome="failure",
+        usage=usage,
+        complete=False,
+    )
+    settlement.record_outcome(
+        "failure", cache_status=cache_status, error=outcome_error, usage=record
+    )
+
+
+def _is_stream_iterator(response: Any) -> bool:
+    return isinstance(response, Generator) or hasattr(response, "__next__")
+
+
+def _is_async_stream_iterator(response: Any) -> bool:
+    return hasattr(response, "__anext__") and hasattr(response, "__aiter__")
 
 
 T_Model = TypeVar("T_Model", bound=BaseModel)
@@ -264,6 +395,7 @@ def _create_sync_wrapper(
             raise ValueError("cache_namespace must be a non-empty string")
         cache_ttl_raw = kwargs.pop("cache_ttl", None)
         cache_ttl = cache_ttl_raw if isinstance(cache_ttl_raw, int) else None
+        observer = _pop_observability(kwargs)
 
         # Inject default model if not provided and available
         if default_model is not None and "model" not in kwargs:
@@ -310,15 +442,25 @@ def _create_sync_wrapper(
 
         # Compute identity once, before retries can mutate the prepared request.
         key = None
-        if cache is not None and response_model is not None:
+        settlement: Any = None
+        collector: Any = None
+        is_stream = bool(new_kwargs.get("stream", False))
+
+        if (cache is not None and response_model is not None) or observer is not None:
             from instructor.cache import (
                 BaseCache,
-                make_request_cache_key,
+                CallSettlement,
+                StreamUsageCollector,
+                cached_raw_usage,
                 client_cache_identity,
+                make_request_cache_key,
+                observe_cached_sync_stream,
+                replay_cached_sync_stream,
             )
             from instructor.v2.core.cache_response import load_cached_response
 
-            if isinstance(cache, BaseCache):
+            cache_usable = isinstance(cache, BaseCache)
+            if cache_usable and response_model is not None:
                 key = make_request_cache_key(
                     client_identity=client_cache_identity(func),
                     request=new_kwargs,
@@ -330,31 +472,154 @@ def _create_sync_wrapper(
                     context=context,
                     strict=strict,
                 )
-                if key is not None:
-                    cached = load_cached_response(
-                        cache, key, response_model, context=context, strict=strict
+            settlement = CallSettlement(
+                uuid4().hex,
+                ledger=observer,
+                key=key,
+                provider=provider.value,
+                mode=str(mode.value),
+                model=new_kwargs.get("model"),
+                attempts=max_retries if isinstance(max_retries, int) else 1,
+            )
+
+            if key is not None:
+                cached = load_cached_response(
+                    cache, key, response_model, context=context, strict=strict
+                )
+                if cached is not None:
+                    if observer is not None:
+                        observer.record_cache_hit(
+                            key=key, fingerprint=settlement.fingerprint
+                        )
+                    if is_stream:
+                        record = settlement.settle(
+                            kind="replay",
+                            outcome="success",
+                            usage=cached_raw_usage(cached),
+                            complete=True,
+                        )
+                        settlement.record_outcome(
+                            "success", cache_status="hit", usage=record
+                        )
+                        _emit_cache_hit_events(
+                            hooks, settlement, record, is_stream=True
+                        )
+                        return replay_cached_sync_stream(cached, settlement=settlement)  # type: ignore[return-value]
+
+                    record = settlement.settle(
+                        kind="hit",
+                        outcome="success",
+                        usage=cached_raw_usage(cached),
+                        complete=True,
                     )
-                    if cached is not None:
-                        return cached  # type: ignore[return-value]
+                    settlement.record_outcome(
+                        "success", cache_status="hit", usage=record
+                    )
+                    _emit_cache_hit_events(hooks, settlement, record, is_stream=False)
+                    return cached  # type: ignore[return-value]
+
+            if key is not None and observer is not None:
+                observer.record_cache_miss(key=key, fingerprint=settlement.fingerprint)
+
+            if is_stream and (key is not None or observer is not None):
+                collector = StreamUsageCollector()
 
         # Use v2 retry logic with registry handlers. Pass an isolated copy of the
         # messages list so reask-handler mutations cannot leak into caller state.
-        response = retry_sync_v2(
-            func=func,
-            response_model=response_model,
-            provider=provider,
-            mode=mode,
-            context=context,
-            max_retries=max_retries,
-            args=args,
-            kwargs=isolate_retry_kwargs(new_kwargs),
-            strict=strict,
-            hooks=hooks,
-            token_budget=token_budget,
-        )
+        try:
+            response = retry_sync_v2(
+                func=func,
+                response_model=response_model,
+                provider=provider,
+                mode=mode,
+                context=context,
+                max_retries=max_retries,
+                args=args,
+                kwargs=isolate_retry_kwargs(new_kwargs),
+                strict=strict,
+                hooks=hooks,
+                token_budget=token_budget,
+                usage_collector=collector,
+            )
+        except Exception as exc:
+            if settlement is not None:
+                _settle_failed_call(
+                    settlement,
+                    exc,
+                    cache_status="miss" if key is not None else "none",
+                )
+                outcome = settlement.outcome
+                _emit_observability(
+                    hooks,
+                    "call:outcome",
+                    outcome.to_dict() if outcome is not None else {"status": "failure"},
+                )
+            raise
+
+        if is_stream and settlement is not None and _is_stream_iterator(response):
+            response = observe_cached_sync_stream(
+                response,
+                cache=cache if key is not None else None,
+                key=key,
+                prepared_model=response_model,
+                settlement=settlement,
+                collector=collector,
+                context=context,
+                strict=strict,
+                ttl=cache_ttl,
+                usage_emitter=_stream_usage_emitter(hooks),
+                event_sink=_observability_sink(hooks),
+            )
+            return response  # type: ignore[return-value]
+
+        if settlement is not None:
+            record = _settle_completed_model(
+                settlement,
+                response,
+                cache_status="miss" if key is not None else "none",
+            )
+            _emit_observability(
+                hooks,
+                "call:outcome",
+                settlement.outcome.to_dict()
+                if settlement.outcome
+                else {
+                    "status": "success",
+                    "usage": record.to_dict(),
+                },
+            )
 
         if key is not None:
-            _store_cached_result(cache, key, response, requested_model, cache_ttl)
+            try:
+                stored = _store_cached_result(
+                    cache, key, response, requested_model, cache_ttl
+                )
+            except Exception as store_exc:
+                if settlement is not None and settlement.ledger is not None:
+                    settlement.ledger.record_cache_store_error(store_exc)
+                _emit_observability(
+                    hooks,
+                    "cache:store-error",
+                    {
+                        "error_type": type(store_exc).__name__,
+                        "key_fingerprint": (
+                            settlement.fingerprint if settlement is not None else None
+                        ),
+                    },
+                )
+                raise
+            if stored and settlement is not None and settlement.ledger is not None:
+                settlement.ledger.record_cache_store(
+                    key=key, fingerprint=settlement.fingerprint
+                )
+                _emit_observability(
+                    hooks,
+                    "cache:store",
+                    {
+                        "key_fingerprint": settlement.fingerprint,
+                        "complete": True,
+                    },
+                )
 
         return response  # type: ignore[return-value]
 
@@ -394,6 +659,7 @@ def _create_async_wrapper(
             raise ValueError("cache_namespace must be a non-empty string")
         cache_ttl_raw = kwargs.pop("cache_ttl", None)
         cache_ttl = cache_ttl_raw if isinstance(cache_ttl_raw, int) else None
+        observer = _pop_observability(kwargs)
 
         # Inject default model if not provided and available
         if default_model is not None and "model" not in kwargs:
@@ -440,15 +706,25 @@ def _create_async_wrapper(
 
         # Compute identity once, before retries can mutate the prepared request.
         key = None
-        if cache is not None and response_model is not None:
+        settlement: Any = None
+        collector: Any = None
+        is_stream = bool(new_kwargs.get("stream", False))
+
+        if (cache is not None and response_model is not None) or observer is not None:
             from instructor.cache import (
                 BaseCache,
-                make_request_cache_key,
+                CallSettlement,
+                StreamUsageCollector,
+                cached_raw_usage,
                 client_cache_identity,
+                make_request_cache_key,
+                observe_cached_async_stream,
+                replay_cached_async_stream,
             )
             from instructor.v2.core.cache_response import load_cached_response
 
-            if isinstance(cache, BaseCache):
+            cache_usable = isinstance(cache, BaseCache)
+            if cache_usable and response_model is not None:
                 key = make_request_cache_key(
                     client_identity=client_cache_identity(func),
                     request=new_kwargs,
@@ -460,31 +736,173 @@ def _create_async_wrapper(
                     context=context,
                     strict=strict,
                 )
-                if key is not None:
-                    cached = load_cached_response(
-                        cache, key, response_model, context=context, strict=strict
+            settlement = CallSettlement(
+                uuid4().hex,
+                ledger=observer,
+                key=key,
+                provider=provider.value,
+                mode=str(mode.value),
+                model=new_kwargs.get("model"),
+                attempts=max_retries if isinstance(max_retries, int) else 1,
+            )
+
+            if key is not None:
+                cached = load_cached_response(
+                    cache, key, response_model, context=context, strict=strict
+                )
+                if cached is not None:
+                    if observer is not None:
+                        observer.record_cache_hit(
+                            key=key, fingerprint=settlement.fingerprint
+                        )
+                    if is_stream:
+                        record = settlement.settle(
+                            kind="replay",
+                            outcome="success",
+                            usage=cached_raw_usage(cached),
+                            complete=True,
+                        )
+                        settlement.record_outcome(
+                            "success", cache_status="hit", usage=record
+                        )
+                        _emit_cache_hit_events(
+                            hooks, settlement, record, is_stream=True
+                        )
+                        return replay_cached_async_stream(cached, settlement=settlement)  # type: ignore[return-value]
+
+                    record = settlement.settle(
+                        kind="hit",
+                        outcome="success",
+                        usage=cached_raw_usage(cached),
+                        complete=True,
                     )
-                    if cached is not None:
-                        return cached  # type: ignore[return-value]
+                    settlement.record_outcome(
+                        "success", cache_status="hit", usage=record
+                    )
+                    _emit_cache_hit_events(hooks, settlement, record, is_stream=False)
+                    return cached  # type: ignore[return-value]
+
+            if key is not None and observer is not None:
+                observer.record_cache_miss(key=key, fingerprint=settlement.fingerprint)
+
+            if is_stream and (key is not None or observer is not None):
+                collector = StreamUsageCollector()
 
         # Use v2 retry logic with registry handlers. Pass an isolated copy of the
         # messages list so reask-handler mutations cannot leak into caller state.
-        response = await retry_async_v2(
-            func=func,
-            response_model=response_model,
-            provider=provider,
-            mode=mode,
-            context=context,
-            max_retries=max_retries,
-            args=args,
-            kwargs=isolate_retry_kwargs(new_kwargs),
-            strict=strict,
-            hooks=hooks,
-            token_budget=token_budget,
-        )
+        try:
+            response = await retry_async_v2(
+                func=func,
+                response_model=response_model,
+                provider=provider,
+                mode=mode,
+                context=context,
+                max_retries=max_retries,
+                args=args,
+                kwargs=isolate_retry_kwargs(new_kwargs),
+                strict=strict,
+                hooks=hooks,
+                token_budget=token_budget,
+                usage_collector=collector,
+            )
+        except asyncio.CancelledError:
+            if settlement is not None:
+                record = settlement.settle(
+                    kind="cancel",
+                    outcome="cancelled",
+                    usage=collector.usage if collector is not None else None,
+                    complete=False,
+                )
+                settlement.record_outcome(
+                    "cancelled", cache_status="miss", usage=record
+                )
+                _emit_observability(
+                    hooks,
+                    "call:outcome",
+                    settlement.outcome.to_dict()
+                    if settlement.outcome
+                    else {"status": "cancelled"},
+                )
+            raise
+        except Exception as exc:
+            if settlement is not None:
+                _settle_failed_call(
+                    settlement,
+                    exc,
+                    cache_status="miss" if key is not None else "none",
+                )
+                outcome = settlement.outcome
+                _emit_observability(
+                    hooks,
+                    "call:outcome",
+                    outcome.to_dict() if outcome is not None else {"status": "failure"},
+                )
+            raise
+
+        if is_stream and settlement is not None and _is_async_stream_iterator(response):
+            response = observe_cached_async_stream(
+                response,
+                cache=cache if key is not None else None,
+                key=key,
+                prepared_model=response_model,
+                settlement=settlement,
+                collector=collector,
+                context=context,
+                strict=strict,
+                ttl=cache_ttl,
+                usage_emitter=_stream_usage_emitter(hooks),
+                event_sink=_observability_sink(hooks),
+            )
+            return response  # type: ignore[return-value]
+
+        if settlement is not None:
+            record = _settle_completed_model(
+                settlement,
+                response,
+                cache_status="miss" if key is not None else "none",
+            )
+            _emit_observability(
+                hooks,
+                "call:outcome",
+                settlement.outcome.to_dict()
+                if settlement.outcome
+                else {
+                    "status": "success",
+                    "usage": record.to_dict(),
+                },
+            )
 
         if key is not None:
-            _store_cached_result(cache, key, response, requested_model, cache_ttl)
+            try:
+                stored = _store_cached_result(
+                    cache, key, response, requested_model, cache_ttl
+                )
+            except Exception as store_exc:
+                if settlement is not None and settlement.ledger is not None:
+                    settlement.ledger.record_cache_store_error(store_exc)
+                _emit_observability(
+                    hooks,
+                    "cache:store-error",
+                    {
+                        "error_type": type(store_exc).__name__,
+                        "key_fingerprint": (
+                            settlement.fingerprint if settlement is not None else None
+                        ),
+                    },
+                )
+                raise
+            if stored and settlement is not None and settlement.ledger is not None:
+                settlement.ledger.record_cache_store(
+                    key=key, fingerprint=settlement.fingerprint
+                )
+                _emit_observability(
+                    hooks,
+                    "cache:store",
+                    {
+                        "key_fingerprint": settlement.fingerprint,
+                        "complete": True,
+                    },
+                )
 
         return response  # type: ignore[return-value]
 

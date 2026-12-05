@@ -12,6 +12,14 @@ if TYPE_CHECKING:
         BatchProcessor as BatchProcessor,
         BatchRequest as BatchRequest,
     )
+    from .cache.observability import (
+        CallOutcome as CallOutcome,
+        CallSettlement as CallSettlement,
+        CacheObserver as CacheObserver,
+        ReleaseResult as ReleaseResult,
+        UsageLedger as UsageLedger,
+        UsageRecord as UsageRecord,
+    )
     from .core import hooks as hooks
     from .core.client import (
         AsyncInstructor as AsyncInstructor,
@@ -126,6 +134,12 @@ __all__ = [
     "BatchProcessor",
     "BatchRequest",
     "BatchJob",
+    "CacheObserver",
+    "UsageLedger",
+    "UsageRecord",
+    "CallOutcome",
+    "CallSettlement",
+    "ReleaseResult",
     "llm_validator",
     "openai_moderation",
     "hooks",
@@ -179,6 +193,12 @@ _LAZY_IMPORTS: dict[str, tuple[str, str | None]] = {
     "BatchProcessor": (".batch", "BatchProcessor"),
     "BatchRequest": (".batch", "BatchRequest"),
     "BatchJob": (".batch", "BatchJob"),
+    "CacheObserver": (".cache.observability", "CacheObserver"),
+    "UsageLedger": (".cache.observability", "UsageLedger"),
+    "UsageRecord": (".cache.observability", "UsageRecord"),
+    "CallOutcome": (".cache.observability", "CallOutcome"),
+    "CallSettlement": (".cache.observability", "CallSettlement"),
+    "ReleaseResult": (".cache.observability", "ReleaseResult"),
     "FinetuneFormat": (".distil", "FinetuneFormat"),
     "Instructions": (".distil", "Instructions"),
     "from_anthropic": (".v2.providers.anthropic.client", "from_anthropic"),

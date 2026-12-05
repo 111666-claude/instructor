@@ -16,6 +16,13 @@ class HookName(Enum):
     COMPLETION_LAST_ATTEMPT = "completion:last_attempt"
     COMPLETION_USAGE = "completion:usage"
     PARSE_ERROR = "parse:error"
+    # Cache / settlement observability (additive; payloads never contain prompts)
+    CACHE_HIT = "cache:hit"
+    CACHE_MISS = "cache:miss"
+    CACHE_STORE = "cache:store"
+    CACHE_STORE_ERROR = "cache:store-error"
+    USAGE_SETTLED = "usage:settled"
+    CALL_OUTCOME = "call:outcome"
 
 
 # Handler protocol types for type safety
@@ -71,6 +78,12 @@ HookNameType = Union[
         "completion:last_attempt",
         "completion:usage",
         "parse:error",
+        "cache:hit",
+        "cache:miss",
+        "cache:store",
+        "cache:store-error",
+        "usage:settled",
+        "call:outcome",
     ],
 ]
 
@@ -229,6 +242,14 @@ class Hooks:
             **kwargs: Optional metadata (attempt_number, max_attempts, is_last_attempt)
         """
         self.emit(HookName.PARSE_ERROR, error, **kwargs)
+
+    def emit_observability(self, event_type: HookNameType, payload: Any) -> None:
+        """Emit a cache/settlement/outcome event with a single payload object.
+
+        The payload is a plain mapping or record containing only key
+        fingerprints, counters and token usage -- never prompt text.
+        """
+        self.emit(self.get_hook_name(event_type), payload)
 
     def off(
         self,
